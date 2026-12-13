@@ -21,6 +21,24 @@ let activeUploadId = null;
 let cancelUploadRequested = false;
 let chmodTarget = null;
 const mockUploads = new Map();
+const mockKeyPairs = [];
+const themeOrder = ['dark', 'light', 'blue'];
+const themeNames = new Set(themeOrder);
+const themeLabels = { dark: 'Тёмная', light: 'Светлая', blue: 'Синяя' };
+function terminalTheme() {
+  const name = document.documentElement.dataset.theme || 'dark';
+  if (name === 'light') return { background: '#ffffff', foreground: '#171a20', cursor: '#1e8aff', cursorAccent: '#ffffff', selectionBackground: '#1e8aff55' };
+  if (name === 'blue') return { background: '#07111f', foreground: '#e6f0ff', cursor: '#55a7ff', cursorAccent: '#07111f', selectionBackground: '#1e8aff66' };
+  return { background: '#0b0b0b', foreground: '#ffffff', cursor: '#1e8aff', cursorAccent: '#0b0b0b', selectionBackground: '#1e8aff66', black: '#111111', red: '#ffffff', green: '#ffffff', yellow: '#ffffff', blue: '#1e8aff', magenta: '#ffffff', cyan: '#1e8aff', white: '#ffffff', brightBlack: '#777777', brightRed: '#ffffff', brightGreen: '#ffffff', brightYellow: '#ffffff', brightBlue: '#63aaff', brightMagenta: '#ffffff', brightCyan: '#63aaff', brightWhite: '#ffffff' };
+}
+function applyTheme(name) {
+  const theme = themeNames.has(name) ? name : 'dark';
+  document.documentElement.dataset.theme = theme;
+  const cycleLabel = $('#themeCycleLabel'); if (cycleLabel) cycleLabel.textContent = `Тема · ${themeLabels[theme]}`;
+  try { localStorage.setItem('servlab-theme', theme); } catch (_) {}
+  if (API.SetAppTheme) Promise.resolve(API.SetAppTheme(theme)).catch(() => {});
+  for (const session of sessions.values()) if (session.terminal) session.terminal.options.theme = terminalTheme();
+}
 
 const mockHosts = [
   { id: 'demo-1', name: 'Production API', address: 'api-01.servlab.dev', port: 22, username: 'deploy', group: 'Production', color: 'blue', authType: 'key' },
@@ -30,6 +48,7 @@ const mockHosts = [
 
 const Mock = {
   DefaultVaultPath: () => '/home/you/.config/ServLab/SFClient/vault.sfv',
+  SetAppTheme: () => {},
   VaultExists: () => true,
   VaultStatus: () => ({ unlocked: true, path: '/home/you/.config/ServLab/SFClient/vault.sfv' }),
   ListHosts: () => mockHosts,
@@ -53,11 +72,17 @@ const Mock = {
     { name: '.env', type: 'file', size: 243, mode: 384, permissions: '-rw-------', modified: '2026-12-10T08:12:00Z' },
   ],
   SFTPDownload: () => btoa('Demo file from ServLab SFClient\n'), SFTPUpload: () => {}, SFTPDelete: () => {}, SFTPChmod: () => {},
+  SFTPDownloadDirectory: () => '',
   SFTPMkdirAll: () => {},
   SFTPUploadStart: (_host, _path, total) => { const id = `demo-upload-${Date.now()}`; mockUploads.set(id, { total, written: 0 }); return id; },
   SFTPUploadChunk: (id, encoded) => { const t = mockUploads.get(id); t.written += atob(encoded).length; return t.written; },
   SFTPUploadFinish: (id) => { mockUploads.delete(id); }, SFTPUploadCancel: (id) => { mockUploads.delete(id); },
   OpenSFTPFileWithOS: () => '/tmp/ServLab-demo-file.txt',
+  ListKeyPairs: () => mockKeyPairs.map(({ id, name, algorithm, comment, createdAt }) => ({ id, name, algorithm, comment, fingerprint: 'SHA256:demo', createdAt })),
+  GetKeyPair: (id) => ({ ...mockKeyPairs.find((pair) => pair.id === id) }),
+  SaveKeyPair: (pair) => { const saved = { ...pair, id: pair.id || `demo-key-${Date.now()}`, createdAt: pair.createdAt || new Date().toISOString() }; mockKeyPairs.push(saved); return { id: saved.id, name: saved.name, algorithm: saved.algorithm, comment: saved.comment, fingerprint: 'SHA256:demo', createdAt: saved.createdAt }; },
+  DeleteKeyPair: (id) => { const i = mockKeyPairs.findIndex((pair) => pair.id === id); if (i >= 0) mockKeyPairs.splice(i, 1); },
+  GenerateSSHKeyPair: (algorithm, passphrase, comment) => ({ privateKey: `-----BEGIN OPENSSH PRIVATE KEY-----\\nDemo ${algorithm} private key\\n-----END OPENSSH PRIVATE KEY-----\\n`, publicKey: `${algorithm === 'rsa' ? 'ssh-rsa' : 'ssh-ed25519'} AAAADEMOservlab ${comment}\\n` }),
 
 };
 const API = W || Mock;
@@ -184,6 +209,125 @@ $$('.auth-tab').forEach((b) => b.addEventListener('click', () => {
   currentAuth = b.dataset.auth; $$('.auth-tab').forEach((x) => x.classList.toggle('active', x === b));
   $('#passwordFields').hidden = currentAuth !== 'password'; $('#keyFields').hidden = currentAuth !== 'key';
 }));
+async function loadKeyManager() {
+  const list = $('#keyManagerList');
+  try {
+    const pairs = await API.ListKeyPairs() || [];
+    $('#keyCount').textContent = String(pairs.length);
+    list.innerHTML = pairs.length ? pairs.map((pair) => `<article class="key-card"><div class="key-card-main"><div class="key-card-icon">⚿</div><div class="key-card-info"><strong>${escapeHTML(pair.name)}</strong><span>${escapeHTML(pair.algorithm)}${pair.comment ? ` · ${escapeHTML(pair.comment)}` : ''}</span><code>${escapeHTML(pair.fingerprint || 'Fingerprint недоступен')}</code></div></div><div class="key-card-actions"><button class="button button-quiet" data-key-details="${escapeHTML(pair.id)}">Открыть</button><button class="button button-quiet" data-key-delete="${escapeHTML(pair.id)}">Удалить</button></div></article>`).join('') : '<div class="key-empty"><strong>Ключей пока нет</strong><span>Создай пару — приватная часть будет сохранена в зашифрованном хранилище.</span></div>';
+  } catch (err) {
+    $('#keyCount').textContent = '0';
+    list.innerHTML = `<div class="key-empty">${escapeHTML(errText(err))}</div>`;
+  }
+}
+async function openManagedKey(id) {
+  try {
+    const pair = await API.GetKeyPair(id);
+    $('#keyDetailsTitle').textContent = pair.name;
+    $('#keyDetailsMeta').textContent = `${pair.algorithm} · создан ${new Date(pair.createdAt).toLocaleString()}`;
+    $('#keyDetailsPrivate').value = pair.privateKey;
+    $('#keyDetailsPublic').value = pair.publicKey;
+    managedKeyDetail = pair;
+    openModal('keyDetailsModal');
+  } catch (err) { showToast(errText(err), 'error'); }
+}
+let managedKeyDetail = null;
+$('#keyManagerGenerate').addEventListener('click', () => {
+  keygenOrigin = 'manager'; resetKeygenDialog(); openModal('keygenModal');
+});
+$('#keyManagerList').addEventListener('click', (e) => {
+  const details = e.target.closest('[data-key-details]'), remove = e.target.closest('[data-key-delete]');
+  if (details) openManagedKey(details.dataset.keyDetails);
+  if (remove) {
+    const id = remove.dataset.keyDelete;
+    showToast('Удалить эту пару ключей из зашифрованного хранилища?', 'confirm', [
+      { label: 'Удалить', primary: true, run: async () => { try { await API.DeleteKeyPair(id); await loadKeyManager(); showToast('Ключ удалён.'); } catch (err) { showToast(errText(err), 'error'); } } },
+      { label: 'Отмена' },
+    ]);
+  }
+});
+function resetKeygenDialog() {
+  $('#keygenError').textContent = ''; $('#keygenControls').hidden = false; $('#keygenResult').hidden = true;
+  $('#keygenName').value = ''; $('#keygenPassphrase').value = ''; $('#keygenComment').value = 'ServLab SFClient';
+  $('#keygenSaveManager').disabled = false; $('#keygenSaveManager').textContent = 'Сохранить в менеджер';
+  $('#keygenSaveManager').hidden = false; $('#keygenUse').hidden = keygenOrigin !== 'host';
+  generatedKeyPair = null;
+}
+let keygenOrigin = 'host';
+let generatedKeyPair = null;
+$('#keygenOpen').addEventListener('click', () => {
+  keygenOrigin = 'host'; resetKeygenDialog(); openModal('keygenModal');
+});
+$('#keygenGenerate').addEventListener('click', async () => {
+  $('#keygenError').textContent = ''; $('#keygenControls').hidden = false; $('#keygenResult').hidden = true;
+  generatedKeyPair = null; openModal('keygenModal');
+});
+$('#keygenGenerate').addEventListener('click', async () => {
+  const button = $('#keygenGenerate'); button.disabled = true; $('#keygenError').textContent = '';
+  try {
+    const name = $('#keygenName').value.trim() || (keygenOrigin === 'host' ? `${$('#hostName').value.trim() || 'ssh'}-key` : '');
+    if (!name) throw new Error('Укажи имя ключа.');
+    $('#keygenName').value = name;
+    const algorithm = $('#keygenAlgorithm').value;
+    const passphrase = $('#keygenPassphrase').value;
+    const comment = $('#keygenComment').value.trim();
+    const generated = await API.GenerateSSHKeyPair(algorithm, passphrase, comment);
+    generatedKeyPair = { ...generated, name, algorithm, comment, passphrase };
+    $('#generatedPrivateKey').value = generatedKeyPair.privateKey;
+    $('#generatedPublicKey').value = generatedKeyPair.publicKey;
+    $('#keygenSaveManager').hidden = false;
+    $('#keygenUse').hidden = keygenOrigin !== 'host';
+    $('#keygenControls').hidden = true; $('#keygenResult').hidden = false;
+  } catch (err) { $('#keygenError').textContent = errText(err); }
+  finally { button.disabled = false; }
+});
+function downloadTextFile(filename, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+  const a = document.createElement('a'); a.href = url; a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+$('#keygenPrivateDownload').addEventListener('click', () => { if (generatedKeyPair) downloadTextFile($('#keygenAlgorithm').value === 'rsa' ? 'id_rsa' : 'id_ed25519', generatedKeyPair.privateKey); });
+$('#keygenPublicDownload').addEventListener('click', () => { if (generatedKeyPair) downloadTextFile(`${$('#keygenAlgorithm').value === 'rsa' ? 'id_rsa' : 'id_ed25519'}.pub`, generatedKeyPair.publicKey); });
+$('#keygenSaveManager').addEventListener('click', async () => {
+  if (!generatedKeyPair) return;
+  const button = $('#keygenSaveManager'); button.disabled = true;
+  try {
+    const info = await API.SaveKeyPair(generatedKeyPair);
+    generatedKeyPair.id = info.id;
+    button.textContent = 'Сохранено в менеджер';
+    await loadKeyManager();
+    showToast(`Ключ «${generatedKeyPair.name}» сохранён в зашифрованном хранилище.`);
+    if (keygenOrigin === 'manager') closeModal('keygenModal');
+  } catch (err) { showToast(errText(err), 'error'); button.disabled = false; }
+});
+$('#keygenUse').addEventListener('click', () => {
+  if (!generatedKeyPair) return;
+  $('#hostPrivateKey').value = generatedKeyPair.privateKey;
+  $('#hostKeyPassphrase').value = $('#keygenPassphrase').value;
+  currentAuth = 'key'; $$('.auth-tab').forEach((x) => x.classList.toggle('active', x.dataset.auth === 'key'));
+  $('#passwordFields').hidden = true; $('#keyFields').hidden = false;
+  closeModal('keygenModal'); showToast('Приватный ключ перенесён в параметры хоста.');
+});
+function managedKeyFilename(suffix = '') {
+  const safe = String(managedKeyDetail?.name || 'ssh-key').replace(/[^a-z0-9._-]+/gi, '-').replace(/^-+|-+$/g, '') || 'ssh-key';
+  return `${safe}${suffix}`;
+}
+$('#keyCopyPrivate').addEventListener('click', async () => { try { await writeClipboardText($('#keyDetailsPrivate').value); showToast('Приватный ключ скопирован.'); } catch (err) { showToast(errText(err), 'error'); } });
+$('#keyCopyPublic').addEventListener('click', async () => { try { await writeClipboardText($('#keyDetailsPublic').value); showToast('Публичный ключ скопирован.'); } catch (err) { showToast(errText(err), 'error'); } });
+$('#keyDownloadPrivate').addEventListener('click', () => { if (managedKeyDetail) downloadTextFile(managedKeyFilename(), managedKeyDetail.privateKey); });
+$('#keyDownloadPublic').addEventListener('click', () => { if (managedKeyDetail) downloadTextFile(managedKeyFilename('.pub'), managedKeyDetail.publicKey); });
+$('#keyDetailsUse').addEventListener('click', async () => {
+  if (!managedKeyDetail) return;
+  const pair = managedKeyDetail;
+  closeModal('keyDetailsModal');
+  await showHostForm();
+  $('#hostName').value = pair.name;
+  $('#hostPrivateKey').value = pair.privateKey;
+  $('#hostKeyPassphrase').value = pair.passphrase || '';
+  currentAuth = 'key';
+  $$('.auth-tab').forEach((tab) => tab.classList.toggle('active', tab.dataset.auth === 'key'));
+  $('#passwordFields').hidden = true; $('#keyFields').hidden = false;
+});
 $('#hostForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const h = { id: $('#hostId').value, name: $('#hostName').value, address: $('#hostAddress').value, port: Number($('#hostPort').value) || 22, username: $('#hostUsername').value, group: $('#hostGroup').value, color: 'blue', authType: currentAuth, password: $('#hostPassword').value, privateKey: $('#hostPrivateKey').value, keyPassphrase: $('#hostKeyPassphrase').value };
@@ -204,13 +348,14 @@ $('#filterAll').addEventListener('click', () => { $('#searchInput').value = ''; 
 $$('.nav-item').forEach((b) => b.addEventListener('click', () => {
   if (b.dataset.view === 'sftp') {
     if (currentSftpHost) openSftp(currentSftpHost.id, activeSessionId && sessions.get(activeSessionId)?.host.id === currentSftpHost.id ? 'terminal' : 'hosts'); else showHostPicker('sftp');
-  } else switchView(b.dataset.view);
+  } else if (b.dataset.view === 'keys') { switchView('keys'); loadKeyManager(); }
+  else switchView(b.dataset.view);
 }));
 function switchView(name) {
-  const showingHosts = name === 'hosts', terminal = name === 'terminal', sftp = name === 'sftp';
-  $('#hostsView').hidden = !showingHosts; $('#terminalView').hidden = !terminal; $('#sftpView').hidden = !sftp;
+  const showingHosts = name === 'hosts', terminal = name === 'terminal', sftp = name === 'sftp', keys = name === 'keys';
+  $('#hostsView').hidden = !showingHosts; $('#terminalView').hidden = !terminal; $('#sftpView').hidden = !sftp; $('#keysView').hidden = !keys;
   $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
-  $('#crumbCurrent').textContent = terminal ? 'Терминал' : sftp ? 'SFTP' : 'Хосты';
+  $('#crumbCurrent').textContent = terminal ? 'Терминал' : sftp ? 'SFTP' : keys ? 'Менеджер ключей' : 'Хосты';
 }
 function showHostPicker(purpose = 'ssh') {
   hostPickerPurpose = purpose;
@@ -242,11 +387,27 @@ function createTerminalForSession(session) {
     cursorBlink: true, convertEol: false, scrollback: 5000, fontSize: 12,
     fontFamily: 'Cascadia Mono, Consolas, "SFMono-Regular", monospace',
     allowTransparency: false,
-    theme: { background: '#0b0b0b', foreground: '#ffffff', cursor: '#1e8aff', cursorAccent: '#0b0b0b', selectionBackground: '#1e8aff66', black: '#111111', red: '#ffffff', green: '#ffffff', yellow: '#ffffff', blue: '#1e8aff', magenta: '#ffffff', cyan: '#1e8aff', white: '#ffffff', brightBlack: '#777777', brightRed: '#ffffff', brightGreen: '#ffffff', brightYellow: '#ffffff', brightBlue: '#63aaff', brightMagenta: '#ffffff', brightCyan: '#63aaff', brightWhite: '#ffffff' },
+    theme: terminalTheme(),
   });
   const fitAddon = new FitAddonCtor();
   terminal.loadAddon(fitAddon); terminal.open(pane);
   session.pane = pane; session.terminal = terminal; session.fitAddon = fitAddon; session.inputQueue = ''; session.inputTimer = null; session.mockCommand = '';
+  terminal.attachCustomKeyEventHandler((event) => {
+    if (event.type !== 'keydown' || !(event.ctrlKey || event.metaKey) || !event.shiftKey) return true;
+    const key = event.key.toLowerCase();
+    if (key === 'c') {
+      event.preventDefault();
+      const selected = terminal.getSelection();
+      if (selected) writeClipboardText(selected).catch((err) => showToast(errText(err), 'error'));
+      return false;
+    }
+    if (key === 'v') {
+      event.preventDefault();
+      readClipboardText().then((text) => { if (text) queueTerminalInput(session, text); }).catch((err) => showToast(errText(err), 'error'));
+      return false;
+    }
+    return true;
+  });
   terminal.onData((data) => queueTerminalInput(session, data));
   terminal.onResize(({ cols, rows }) => { Promise.resolve(API.ResizeTerminal(session.id, cols, rows)).catch(() => {}); });
   setTimeout(() => fitTerminal(session), 0);
@@ -254,6 +415,16 @@ function createTerminalForSession(session) {
 function fitTerminal(session) {
   if (!session?.fitAddon || !session.pane?.isConnected || session.pane.offsetParent === null) return;
   try { session.fitAddon.fit(); } catch (_) {}
+}
+async function writeClipboardText(text) {
+  if (Runtime?.ClipboardSetText) return Runtime.ClipboardSetText(text);
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
+  throw new Error('Буфер обмена недоступен');
+}
+async function readClipboardText() {
+  if (Runtime?.ClipboardGetText) return Runtime.ClipboardGetText();
+  if (navigator.clipboard?.readText) return navigator.clipboard.readText();
+  throw new Error('Буфер обмена недоступен');
 }
 function queueTerminalInput(session, data) {
   session.inputQueue += data;
@@ -383,7 +554,7 @@ async function loadSftp() {
   const path = $('#sftpPath').value || '.'; $('#sftpFiles').innerHTML = '<div class="sftp-empty">Загрузка…</div>';
   try {
     const files = await API.SFTPList(currentSftpHost.id, path);
-    $('#sftpFiles').innerHTML = files.map((f) => `<div class="sftp-row"><div class="sftp-name" data-name="${escapeHTML(f.name)}" data-type="${f.type}"><span class="file-icon">${f.type === 'directory' ? '▰' : '▧'}</span>${escapeHTML(f.name)}</div><span class="sftp-size">${f.type === 'directory' ? '—' : formatSize(f.size)}</span><button class="permission-button" data-chmod="${escapeHTML(f.name)}" data-mode="${Number(f.mode ?? 420)}" ${f.name === '..' ? 'disabled' : ''}>${escapeHTML(f.permissions || permissionsText(Number(f.mode ?? 420), f.type))}</button><span class="sftp-date">${f.modified ? new Date(f.modified).toLocaleString() : '—'}</span><div class="sftp-file-actions">${f.type === 'directory' ? '' : `<button data-file-edit="${escapeHTML(f.name)}" title="Открыть в редакторе">✎</button><button data-file-open="${escapeHTML(f.name)}" title="Открыть приложением Windows">↗</button><button data-file-download="${escapeHTML(f.name)}" title="Скачать">↓</button>`}</div></div>`).join('') || '<div class="sftp-empty">Папка пуста</div>';
+    $('#sftpFiles').innerHTML = files.map((f) => `<div class="sftp-row"><div class="sftp-name" data-name="${escapeHTML(f.name)}" data-type="${f.type}"><span class="file-icon">${f.type === 'directory' ? '▰' : '▧'}</span>${escapeHTML(f.name)}</div><span class="sftp-size">${f.type === 'directory' ? '—' : formatSize(f.size)}</span><button class="permission-button" data-chmod="${escapeHTML(f.name)}" data-mode="${Number(f.mode ?? 420)}" ${f.name === '..' ? 'disabled' : ''}>${escapeHTML(f.permissions || permissionsText(Number(f.mode ?? 420), f.type))}</button><span class="sftp-date">${f.modified ? new Date(f.modified).toLocaleString() : '—'}</span><div class="sftp-file-actions">${f.type === 'directory' ? (f.name === '..' ? '' : `<button data-dir-download="${escapeHTML(f.name)}" title="Скачать папку ZIP">⇩</button>`) : `<button data-file-edit="${escapeHTML(f.name)}" title="Открыть в редакторе">✎</button><button data-file-open="${escapeHTML(f.name)}" title="Открыть приложением Windows">↗</button><button data-file-download="${escapeHTML(f.name)}" title="Скачать">↓</button>`}</div></div>`).join('') || '<div class="sftp-empty">Папка пуста</div>';
     $('#sftpStatus').textContent = `${files.length} элементов · ${path}`;
   } catch (e) { $('#sftpFiles').innerHTML = `<div class="sftp-empty">${escapeHTML(errText(e))}</div>`; $('#sftpStatus').textContent = 'Не удалось прочитать каталог'; }
 }
@@ -392,6 +563,10 @@ function bytesToBase64(bytes) {
   let binary = '';
   for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(binary);
+}
+async function downloadRemoteDirectory(name) {
+  const localPath = await API.SFTPDownloadDirectory(currentSftpHost.id, remotePath(name));
+  if (localPath) showToast(`Папка скачана в архив: ${localPath}`);
 }
 async function downloadRemoteFile(name) {
   const encoded = await API.SFTPDownload(currentSftpHost.id, remotePath(name));
@@ -450,10 +625,12 @@ $('#sftpFiles').addEventListener('click', async (e) => {
   const edit = e.target.closest('[data-file-edit]');
   const open = e.target.closest('[data-file-open]');
   const download = e.target.closest('[data-file-download]');
+  const dirDownload = e.target.closest('[data-dir-download]');
   if (chmod) { openChmod(chmod.dataset.chmod, Number(chmod.dataset.mode)); return; }
   if (edit) { await openRemoteEditor(edit.dataset.fileEdit); return; }
   if (open) { await openRemoteWithOS(open.dataset.fileOpen); return; }
   if (download) { try { await downloadRemoteFile(download.dataset.fileDownload); } catch (err) { showToast(errText(err), 'error'); } return; }
+  if (dirDownload) { try { await downloadRemoteDirectory(dirDownload.dataset.dirDownload); } catch (err) { showToast(errText(err), 'error'); } return; }
   if (item) {
     const name = item.dataset.name;
     if (name === '..') { $('#sftpUp').click(); return; }
@@ -622,5 +799,12 @@ document.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#searchInput').focus(); }
   if (e.key === 'Escape') $$('.modal-backdrop:not([hidden])').forEach((m) => { if (m.id !== 'vaultModal') closeModal(m.id); });
 });
+$('#themeCycle').addEventListener('click', () => {
+  const active = document.documentElement.dataset.theme || 'dark';
+  applyTheme(themeOrder[(themeOrder.indexOf(active) + 1) % themeOrder.length]);
+});
+let savedTheme = 'dark';
+try { savedTheme = localStorage.getItem('servlab-theme') || 'dark'; } catch (_) {}
+applyTheme(savedTheme);
 ensureSSHListeners();
 initVault();

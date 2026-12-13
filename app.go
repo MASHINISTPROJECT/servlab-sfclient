@@ -1,19 +1,24 @@
 package main
 
 import (
+	"archive/zip"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
@@ -42,8 +47,29 @@ type Host struct {
 	CreatedAt     string `json:"createdAt"`
 }
 
+type SSHKeyPair struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Algorithm  string `json:"algorithm"`
+	Comment    string `json:"comment,omitempty"`
+	PrivateKey string `json:"privateKey"`
+	PublicKey  string `json:"publicKey"`
+	Passphrase string `json:"passphrase,omitempty"`
+	CreatedAt  string `json:"createdAt"`
+}
+
+type SSHKeyPairInfo struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Algorithm   string `json:"algorithm"`
+	Comment     string `json:"comment,omitempty"`
+	Fingerprint string `json:"fingerprint"`
+	CreatedAt   string `json:"createdAt"`
+}
+
 type vaultData struct {
-	Hosts []Host `json:"hosts"`
+	Hosts    []Host       `json:"hosts"`
+	KeyPairs []SSHKeyPair `json:"keyPairs,omitempty"`
 }
 type vaultEnvelope struct {
 	Version int    `json:"version"`
@@ -77,6 +103,23 @@ type App struct {
 	sessions  map[string]*shellSession
 	uploadMu  sync.Mutex
 	uploads   map[string]*sftpUploadTransfer
+}
+
+func (a *App) SetAppTheme(theme string) {
+	if a.ctx == nil {
+		return
+	}
+	switch theme {
+	case "light":
+		runtime.WindowSetLightTheme(a.ctx)
+		runtime.WindowSetBackgroundColour(a.ctx, 242, 244, 248, 255)
+	case "blue":
+		runtime.WindowSetDarkTheme(a.ctx)
+		runtime.WindowSetBackgroundColour(a.ctx, 7, 17, 31, 255)
+	default:
+		runtime.WindowSetDarkTheme(a.ctx)
+		runtime.WindowSetBackgroundColour(a.ctx, 10, 10, 10, 255)
+	}
 }
 
 func NewApp() *App {
@@ -439,6 +482,109 @@ func (a *App) DeleteHost(id string) error {
 	}
 	return errors.New("сервер не найден")
 }
+func keyPairSummary(pair SSHKeyPair) SSHKeyPairInfo {
+	public, _, _, _, err := ssh.ParseAuthorizedKey([]byte(pair.PublicKey))
+	fingerprint := ""
+	if err == nil {
+		fingerprint = ssh.FingerprintSHA256(public)
+	}
+	return SSHKeyPairInfo{ID: pair.ID, Name: pair.Name, Algorithm: pair.Algorithm, Comment: pair.Comment, Fingerprint: fingerprint, CreatedAt: pair.CreatedAt}
+}
+
+func (a *App) ListKeyPairs() ([]SSHKeyPairInfo, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if err := a.ensureUnlocked(); err != nil {
+		return nil, err
+	}
+	out := make([]SSHKeyPairInfo, 0, len(a.vault.KeyPairs))
+	for _, pair := range a.vault.KeyPairs {
+		out = append(out, keyPairSummary(pair))
+	}
+	return out, nil
+}
+
+func (a *App) GetKeyPair(id string) (SSHKeyPair, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if err := a.ensureUnlocked(); err != nil {
+		return SSHKeyPair{}, err
+	}
+	for _, pair := range a.vault.KeyPairs {
+		if pair.ID == id {
+			return pair, nil
+		}
+	}
+	return SSHKeyPair{}, errors.New("SSH-ключ не найден")
+}
+
+func (a *App) SaveKeyPair(pair SSHKeyPair) (SSHKeyPairInfo, error) {
+	pair.Name = strings.TrimSpace(pair.Name)
+	pair.Comment = strings.TrimSpace(pair.Comment)
+	if pair.Name == "" || pair.PrivateKey == "" || pair.PublicKey == "" {
+		return SSHKeyPairInfo{}, errors.New("укажите имя и оба ключа")
+	}
+	var signer ssh.Signer
+	var err error
+	if pair.Passphrase != "" {
+		signer, err = ssh.ParsePrivateKeyWithPassphrase([]byte(pair.PrivateKey), []byte(pair.Passphrase))
+	} else {
+		signer, err = ssh.ParsePrivateKey([]byte(pair.PrivateKey))
+	}
+	if err != nil {
+		return SSHKeyPairInfo{}, fmt.Errorf("не удалось прочитать приватный ключ: %w", err)
+	}
+	public, _, _, _, err := ssh.ParseAuthorizedKey([]byte(pair.PublicKey))
+	if err != nil {
+		return SSHKeyPairInfo{}, fmt.Errorf("не удалось прочитать публичный ключ: %w", err)
+	}
+	if subtle.ConstantTimeCompare(signer.PublicKey().Marshal(), public.Marshal()) != 1 {
+		return SSHKeyPairInfo{}, errors.New("публичный и приватный ключи не совпадают")
+	}
+	if pair.Algorithm == "" {
+		pair.Algorithm = signer.PublicKey().Type()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.ensureUnlocked(); err != nil {
+		return SSHKeyPairInfo{}, err
+	}
+	if pair.ID == "" {
+		pair.ID = randomID()
+		pair.CreatedAt = time.Now().Format(time.RFC3339)
+	}
+	updated := false
+	for i := range a.vault.KeyPairs {
+		if a.vault.KeyPairs[i].ID == pair.ID {
+			a.vault.KeyPairs[i] = pair
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		a.vault.KeyPairs = append(a.vault.KeyPairs, pair)
+	}
+	if err := a.save(); err != nil {
+		return SSHKeyPairInfo{}, err
+	}
+	return keyPairSummary(pair), nil
+}
+
+func (a *App) DeleteKeyPair(id string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.ensureUnlocked(); err != nil {
+		return err
+	}
+	for i, pair := range a.vault.KeyPairs {
+		if pair.ID == id {
+			a.vault.KeyPairs = append(a.vault.KeyPairs[:i], a.vault.KeyPairs[i+1:]...)
+			return a.save()
+		}
+	}
+	return errors.New("SSH-ключ не найден")
+}
+
 func (a *App) ConnectHost(id string) (string, error) {
 	h, err := a.hostSecret(id)
 	if err != nil {
@@ -685,6 +831,160 @@ func (a *App) SFTPList(id, path string) ([]map[string]interface{}, error) {
 	}
 	return out, nil
 }
+func (a *App) SFTPDownloadDirectory(id, remote string) (string, error) {
+	h, err := a.hostSecret(id)
+	if err != nil {
+		return "", err
+	}
+	client, err := a.dial(h)
+	if err != nil {
+		return "", err
+	}
+	defer client.Close()
+	s, err := sftp.NewClient(client)
+	if err != nil {
+		return "", err
+	}
+	defer s.Close()
+	info, err := s.Stat(remote)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", errors.New("выбранный путь не является папкой")
+	}
+	rootName := path.Base(path.Clean(remote))
+	if rootName == "." || rootName == "/" || rootName == "" {
+		rootName = "folder"
+	}
+	output, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
+		Title:                "Скачать папку как ZIP",
+		DefaultFilename:      rootName + ".zip",
+		CanCreateDirectories: true,
+		Filters:              []runtime.FileFilter{{DisplayName: "ZIP-архив (*.zip)", Pattern: "*.zip"}},
+	})
+	if err != nil || output == "" {
+		return output, err
+	}
+	local, err := os.Create(output)
+	if err != nil {
+		return "", err
+	}
+	archive := zip.NewWriter(local)
+	var addTree func(remotePath, archivePath string, fileInfo os.FileInfo) error
+	addTree = func(remotePath, archivePath string, fileInfo os.FileInfo) error {
+		if fileInfo.Mode()&os.ModeSymlink != 0 || (!fileInfo.IsDir() && !fileInfo.Mode().IsRegular()) {
+			return nil
+		}
+		header, err := zip.FileInfoHeader(fileInfo)
+		if err != nil {
+			return err
+		}
+		header.Name = filepath.ToSlash(archivePath)
+		if fileInfo.IsDir() {
+			header.Name += "/"
+			header.Method = zip.Store
+			if _, err := archive.CreateHeader(header); err != nil {
+				return err
+			}
+			children, err := s.ReadDir(remotePath)
+			if err != nil {
+				return err
+			}
+			for _, child := range children {
+				if child.Name() == "." || child.Name() == ".." {
+					continue
+				}
+				childRemote := path.Join(remotePath, child.Name())
+				childArchive := path.Join(archivePath, strings.ReplaceAll(child.Name(), "\\", "_"))
+				if err := addTree(childRemote, childArchive, child); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		header.Method = zip.Deflate
+		entry, err := archive.CreateHeader(header)
+		if err != nil {
+			return err
+		}
+		remoteFile, err := s.Open(remotePath)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(entry, remoteFile)
+		closeErr := remoteFile.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	}
+	rootInfo, err := s.Stat(remote)
+	if err == nil {
+		err = addTree(remote, rootName, rootInfo)
+	}
+	archiveErr := archive.Close()
+	localErr := local.Close()
+	if err != nil {
+		_ = os.Remove(output)
+		return "", err
+	}
+	if archiveErr != nil {
+		_ = os.Remove(output)
+		return "", archiveErr
+	}
+	if localErr != nil {
+		_ = os.Remove(output)
+		return "", localErr
+	}
+	return output, nil
+}
+
+func (a *App) GenerateSSHKeyPair(algorithm, passphrase, comment string) (map[string]string, error) {
+	if strings.TrimSpace(comment) == "" {
+		comment = "ServLab SFClient"
+	}
+	var privateKey interface{}
+	switch strings.ToLower(strings.TrimSpace(algorithm)) {
+	case "ed25519":
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		privateKey = key
+	case "rsa":
+		key, err := rsa.GenerateKey(rand.Reader, 3072)
+		if err != nil {
+			return nil, err
+		}
+		privateKey = key
+	default:
+		return nil, errors.New("неподдерживаемый алгоритм SSH-ключа")
+	}
+	var block *pem.Block
+	var err error
+	if passphrase == "" {
+		block, err = ssh.MarshalPrivateKey(privateKey, comment)
+	} else {
+		block, err = ssh.MarshalPrivateKeyWithPassphrase(privateKey, comment, []byte(passphrase))
+	}
+	if err != nil {
+		return nil, err
+	}
+	signer, err := ssh.NewSignerFromKey(privateKey)
+	if err != nil {
+		return nil, err
+	}
+	publicKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
+	if safeComment := strings.Join(strings.Fields(comment), " "); safeComment != "" {
+		publicKey += " " + safeComment
+	}
+	return map[string]string{
+		"privateKey": string(pem.EncodeToMemory(block)),
+		"publicKey":  publicKey + "\n",
+	}, nil
+}
+
 func (a *App) SFTPDownload(id, remote string) (string, error) {
 	h, err := a.hostSecret(id)
 	if err != nil {

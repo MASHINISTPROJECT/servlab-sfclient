@@ -18,8 +18,20 @@ export function DeleteHost(arg1) {
   return window['go']['main']['App']['DeleteHost'](arg1);
 }
 
+export function DeleteKeyPair(arg1) {
+  return window['go']['main']['App']['DeleteKeyPair'](arg1);
+}
+
+export function GenerateSSHKeyPair(arg1, arg2, arg3) {
+  return window['go']['main']['App']['GenerateSSHKeyPair'](arg1, arg2, arg3);
+}
+
 export function GetHost(arg1) {
   return window['go']['main']['App']['GetHost'](arg1);
+}
+
+export function GetKeyPair(arg1) {
+  return window['go']['main']['App']['GetKeyPair'](arg1);
 }
 
 export function InitializeVault(arg1, arg2) {
@@ -28,6 +40,10 @@ export function InitializeVault(arg1, arg2) {
 
 export function ListHosts() {
   return window['go']['main']['App']['ListHosts']();
+}
+
+export function ListKeyPairs() {
+  return window['go']['main']['App']['ListKeyPairs']();
 }
 
 export function LockVault() {
@@ -52,6 +68,10 @@ export function SFTPDelete(arg1, arg2) {
 
 export function SFTPDownload(arg1, arg2) {
   return window['go']['main']['App']['SFTPDownload'](arg1, arg2);
+}
+
+export function SFTPDownloadDirectory(arg1, arg2) {
+  return window['go']['main']['App']['SFTPDownloadDirectory'](arg1, arg2);
 }
 
 export function SFTPList(arg1, arg2) {
@@ -86,8 +106,16 @@ export function SaveHost(arg1) {
   return window['go']['main']['App']['SaveHost'](arg1);
 }
 
+export function SaveKeyPair(arg1) {
+  return window['go']['main']['App']['SaveKeyPair'](arg1);
+}
+
 export function SendInput(arg1, arg2) {
   return window['go']['main']['App']['SendInput'](arg1, arg2);
+}
+
+export function SetAppTheme(arg1) {
+  return window['go']['main']['App']['SetAppTheme'](arg1);
 }
 
 export function UnlockVault(arg1, arg2) {

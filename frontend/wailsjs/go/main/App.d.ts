@@ -10,11 +10,19 @@ export function DefaultVaultPath():Promise<string>;
 
 export function DeleteHost(arg1:string):Promise<void>;
 
+export function DeleteKeyPair(arg1:string):Promise<void>;
+
+export function GenerateSSHKeyPair(arg1:string,arg2:string,arg3:string):Promise<Record<string, string>>;
+
 export function GetHost(arg1:string):Promise<main.Host>;
+
+export function GetKeyPair(arg1:string):Promise<main.SSHKeyPair>;
 
 export function InitializeVault(arg1:string,arg2:string):Promise<void>;
 
 export function ListHosts():Promise<Array<main.Host>>;
+
+export function ListKeyPairs():Promise<Array<main.SSHKeyPairInfo>>;
 
 export function LockVault():Promise<void>;
 
@@ -27,6 +35,8 @@ export function SFTPChmod(arg1:string,arg2:string,arg3:number):Promise<void>;
 export function SFTPDelete(arg1:string,arg2:string):Promise<void>;
 
 export function SFTPDownload(arg1:string,arg2:string):Promise<string>;
+
+export function SFTPDownloadDirectory(arg1:string,arg2:string):Promise<string>;
 
 export function SFTPList(arg1:string,arg2:string):Promise<Array<Record<string, any>>>;
 
@@ -44,7 +54,11 @@ export function SFTPUploadStart(arg1:string,arg2:string,arg3:number):Promise<str
 
 export function SaveHost(arg1:main.Host):Promise<main.Host>;
 
+export function SaveKeyPair(arg1:main.SSHKeyPair):Promise<main.SSHKeyPairInfo>;
+
 export function SendInput(arg1:string,arg2:string):Promise<void>;
+
+export function SetAppTheme(arg1:string):Promise<void>;
 
 export function UnlockVault(arg1:string,arg2:string):Promise<void>;
 

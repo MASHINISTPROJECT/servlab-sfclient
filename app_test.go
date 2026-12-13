@@ -1,11 +1,85 @@
 package main
 
 import (
+	"golang.org/x/crypto/ssh"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestKeyPairVaultCRUD(t *testing.T) {
+	vaultPath := filepath.Join(t.TempDir(), "keys.sfv")
+	app := NewApp()
+	if err := app.InitializeVault(vaultPath, "strong test password"); err != nil {
+		t.Fatal(err)
+	}
+	generated, err := app.GenerateSSHKeyPair("ed25519", "key passphrase", "manager test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := app.SaveKeyPair(SSHKeyPair{Name: "deploy", Algorithm: "ed25519", Comment: "manager test", PrivateKey: generated["privateKey"], PublicKey: generated["publicKey"], Passphrase: "key passphrase"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.ID == "" || info.Fingerprint == "" {
+		t.Fatalf("expected key ID and fingerprint: %#v", info)
+	}
+	listed, err := app.ListKeyPairs()
+	if err != nil || len(listed) != 1 || listed[0].Name != "deploy" {
+		t.Fatalf("unexpected key list: %#v, %v", listed, err)
+	}
+	if _, err := app.GetKeyPair(info.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.LockVault(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.UnlockVault(vaultPath, "strong test password"); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := app.GetKeyPair(info.ID)
+	if err != nil || stored.Passphrase != "key passphrase" {
+		t.Fatalf("encrypted key material did not round-trip: %v", err)
+	}
+	if err := app.DeleteKeyPair(info.ID); err != nil {
+		t.Fatal(err)
+	}
+	listed, err = app.ListKeyPairs()
+	if err != nil || len(listed) != 0 {
+		t.Fatalf("key delete failed: %#v, %v", listed, err)
+	}
+}
+
+func TestGenerateSSHKeyPair(t *testing.T) {
+	app := NewApp()
+	pair, err := app.GenerateSSHKeyPair("ed25519", "safe passphrase", "deploy key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(pair["publicKey"], "ssh-ed25519 ") || !strings.HasSuffix(strings.TrimSpace(pair["publicKey"]), "deploy key") {
+		t.Fatalf("unexpected public key: %q", pair["publicKey"])
+	}
+	if _, err := ssh.ParsePrivateKey([]byte(pair["privateKey"])); err == nil {
+		t.Fatal("passphrase-protected private key parsed without a passphrase")
+	}
+	if _, err := ssh.ParsePrivateKeyWithPassphrase([]byte(pair["privateKey"]), []byte("safe passphrase")); err != nil {
+		t.Fatalf("could not parse generated encrypted key: %v", err)
+	}
+	rsaPair, err := app.GenerateSSHKeyPair("rsa", "rsa passphrase", "rsa test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(rsaPair["publicKey"], "ssh-rsa ") {
+		t.Fatalf("unexpected RSA public key: %q", rsaPair["publicKey"])
+	}
+	if _, err := ssh.ParsePrivateKeyWithPassphrase([]byte(rsaPair["privateKey"]), []byte("rsa passphrase")); err != nil {
+		t.Fatalf("could not parse generated encrypted RSA key: %v", err)
+	}
+	if _, err := app.GenerateSSHKeyPair("unsupported", "", ""); err == nil {
+		t.Fatal("expected unsupported algorithm to fail")
+	}
+}
 
 func TestCompleteUTF8Prefix(t *testing.T) {
 	data := []byte("btop: \xe2\x94") // split UTF-8 box-drawing rune at end of the SSH read
