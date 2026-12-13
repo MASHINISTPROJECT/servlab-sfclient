@@ -22,13 +22,25 @@ export function OpenSFTPFileWithOS(arg1:string,arg2:string):Promise<string>;
 
 export function ResizeTerminal(arg1:string,arg2:number,arg3:number):Promise<void>;
 
+export function SFTPChmod(arg1:string,arg2:string,arg3:number):Promise<void>;
+
 export function SFTPDelete(arg1:string,arg2:string):Promise<void>;
 
 export function SFTPDownload(arg1:string,arg2:string):Promise<string>;
 
 export function SFTPList(arg1:string,arg2:string):Promise<Array<Record<string, any>>>;
 
+export function SFTPMkdirAll(arg1:string,arg2:string):Promise<void>;
+
 export function SFTPUpload(arg1:string,arg2:string,arg3:string):Promise<void>;
+
+export function SFTPUploadCancel(arg1:string):Promise<void>;
+
+export function SFTPUploadChunk(arg1:string,arg2:string):Promise<number>;
+
+export function SFTPUploadFinish(arg1:string):Promise<void>;
+
+export function SFTPUploadStart(arg1:string,arg2:string,arg3:number):Promise<string>;
 
 export function SaveHost(arg1:main.Host):Promise<main.Host>;
 

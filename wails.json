@@ -9,5 +9,12 @@
   "author": {
     "name": "ServLab",
     "email": ""
+  },
+  "info": {
+    "companyName": "MASHINIST PROJECT",
+    "productName": "ServLab SFClient",
+    "productVersion": "0.1.5",
+    "copyright": "Copyright © 2026 MASHINIST PROJECT",
+    "comments": "SSH & SFTP Client"
   }
 }

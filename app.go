@@ -57,6 +57,16 @@ type shellSession struct {
 	stdin   io.WriteCloser
 }
 
+type sftpUploadTransfer struct {
+	mu      sync.Mutex
+	client  *ssh.Client
+	sftp    *sftp.Client
+	file    *sftp.File
+	remote  string
+	total   int64
+	written int64
+}
+
 type App struct {
 	ctx       context.Context
 	mu        sync.RWMutex
@@ -65,20 +75,30 @@ type App struct {
 	key       []byte
 	unlocked  bool
 	sessions  map[string]*shellSession
+	uploadMu  sync.Mutex
+	uploads   map[string]*sftpUploadTransfer
 }
 
 func NewApp() *App {
-	return &App{sessions: make(map[string]*shellSession), vault: vaultData{Hosts: []Host{}}}
+	return &App{sessions: make(map[string]*shellSession), uploads: make(map[string]*sftpUploadTransfer), vault: vaultData{Hosts: []Host{}}}
 }
 func (a *App) startup(ctx context.Context) { a.ctx = ctx }
 func (a *App) shutdown(ctx context.Context) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for id, s := range a.sessions {
-		_ = s.session.Close()
-		_ = s.client.Close()
+	for id, session := range a.sessions {
+		_ = session.session.Close()
+		_ = session.client.Close()
 		delete(a.sessions, id)
 	}
+	a.uploadMu.Lock()
+	for id, upload := range a.uploads {
+		_ = upload.file.Close()
+		_ = upload.sftp.Close()
+		_ = upload.client.Close()
+		delete(a.uploads, id)
+	}
+	a.uploadMu.Unlock()
 	zero(a.key)
 }
 func (a *App) DefaultVaultPath() string {
@@ -661,7 +681,7 @@ func (a *App) SFTPList(id, path string) ([]map[string]interface{}, error) {
 		if e.IsDir() {
 			kind = "directory"
 		}
-		out = append(out, map[string]interface{}{"name": e.Name(), "type": kind, "size": e.Size(), "modified": e.ModTime().Format(time.RFC3339)})
+		out = append(out, map[string]interface{}{"name": e.Name(), "type": kind, "size": e.Size(), "mode": int64(e.Mode().Perm()), "permissions": e.Mode().String(), "modified": e.ModTime().Format(time.RFC3339)})
 	}
 	return out, nil
 }
@@ -728,6 +748,151 @@ func (a *App) SFTPUpload(id, remote, data string) error {
 	_, err = f.Write(b)
 	return err
 }
+
+const maxSFTPStreamUpload int64 = 10 << 30
+const maxSFTPChunkBytes = 1 << 20
+
+func (a *App) SFTPUploadStart(id, remote string, total int64) (string, error) {
+	if total < 0 || total > maxSFTPStreamUpload {
+		return "", errors.New("размер файла должен быть не больше 10 ГБ")
+	}
+	h, err := a.hostSecret(id)
+	if err != nil {
+		return "", err
+	}
+	client, err := a.dial(h)
+	if err != nil {
+		return "", err
+	}
+	sftpClient, err := sftp.NewClient(client)
+	if err != nil {
+		_ = client.Close()
+		return "", err
+	}
+	file, err := sftpClient.Create(remote)
+	if err != nil {
+		_ = sftpClient.Close()
+		_ = client.Close()
+		return "", err
+	}
+	transferID := randomID()
+	transfer := &sftpUploadTransfer{client: client, sftp: sftpClient, file: file, remote: remote, total: total}
+	a.uploadMu.Lock()
+	a.uploads[transferID] = transfer
+	a.uploadMu.Unlock()
+	a.emitSFTPUploadProgress(transferID, transfer, false)
+	return transferID, nil
+}
+
+func (a *App) SFTPUploadChunk(transferID, encodedChunk string) (int64, error) {
+	chunk, err := base64.StdEncoding.DecodeString(encodedChunk)
+	if err != nil {
+		return 0, err
+	}
+	if len(chunk) > maxSFTPChunkBytes {
+		return 0, errors.New("часть загрузки превышает 1 МБ")
+	}
+	a.uploadMu.Lock()
+	transfer := a.uploads[transferID]
+	if transfer == nil {
+		a.uploadMu.Unlock()
+		return 0, errors.New("загрузка уже закрыта")
+	}
+	transfer.mu.Lock()
+	a.uploadMu.Unlock()
+	defer transfer.mu.Unlock()
+	if transfer.written+int64(len(chunk)) > transfer.total {
+		return transfer.written, errors.New("получено больше данных, чем размер файла")
+	}
+	n, err := transfer.file.Write(chunk)
+	if err != nil {
+		return transfer.written, err
+	}
+	if n != len(chunk) {
+		return transfer.written, io.ErrShortWrite
+	}
+	transfer.written += int64(n)
+	a.emitSFTPUploadProgress(transferID, transfer, false)
+	return transfer.written, nil
+}
+
+func (a *App) SFTPUploadFinish(transferID string) error {
+	a.uploadMu.Lock()
+	transfer := a.uploads[transferID]
+	if transfer == nil {
+		a.uploadMu.Unlock()
+		return errors.New("загрузка уже закрыта")
+	}
+	transfer.mu.Lock()
+	if transfer.written != transfer.total {
+		written, total := transfer.written, transfer.total
+		transfer.mu.Unlock()
+		a.uploadMu.Unlock()
+		return fmt.Errorf("неполная загрузка: записано %d из %d байт", written, total)
+	}
+	delete(a.uploads, transferID)
+	a.uploadMu.Unlock()
+	fileErr := transfer.file.Close()
+	_ = transfer.sftp.Close()
+	_ = transfer.client.Close()
+	transfer.mu.Unlock()
+	if fileErr != nil {
+		return fileErr
+	}
+	a.emitSFTPUploadProgress(transferID, transfer, true)
+	return nil
+}
+
+func (a *App) SFTPUploadCancel(transferID string) error {
+	a.uploadMu.Lock()
+	transfer := a.uploads[transferID]
+	if transfer == nil {
+		a.uploadMu.Unlock()
+		return nil
+	}
+	transfer.mu.Lock()
+	delete(a.uploads, transferID)
+	a.uploadMu.Unlock()
+	_ = transfer.file.Close()
+	_ = transfer.sftp.Remove(transfer.remote)
+	_ = transfer.sftp.Close()
+	_ = transfer.client.Close()
+	transfer.mu.Unlock()
+	return nil
+}
+
+func (a *App) emitSFTPUploadProgress(transferID string, transfer *sftpUploadTransfer, done bool) {
+	percent := 0
+	if transfer.total > 0 {
+		percent = int(transfer.written * 100 / transfer.total)
+	}
+	if done {
+		percent = 100
+	}
+	runtime.EventsEmit(a.ctx, "sftp:upload-progress", map[string]interface{}{
+		"id": transferID, "path": transfer.remote, "bytes": transfer.written,
+		"total": transfer.total, "percent": percent, "done": done,
+	})
+}
+
+func (a *App) SFTPMkdirAll(id, remote string) error {
+	h, err := a.hostSecret(id)
+	if err != nil {
+		return err
+	}
+	client, err := a.dial(h)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	s, err := sftp.NewClient(client)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	return s.MkdirAll(remote)
+}
+
 func (a *App) SFTPDelete(id, remote string) error {
 	h, err := a.hostSecret(id)
 	if err != nil {
@@ -744,6 +909,24 @@ func (a *App) SFTPDelete(id, remote string) error {
 	}
 	defer s.Close()
 	return s.Remove(remote)
+}
+
+func (a *App) SFTPChmod(id, remote string, mode int64) error {
+	h, err := a.hostSecret(id)
+	if err != nil {
+		return err
+	}
+	client, err := a.dial(h)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	s, err := sftp.NewClient(client)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	return s.Chmod(remote, os.FileMode(mode&0777))
 }
 
 // OpenSFTPFileWithOS downloads a remote file to the local temp folder and opens

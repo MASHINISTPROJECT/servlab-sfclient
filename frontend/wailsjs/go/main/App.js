@@ -42,6 +42,10 @@ export function ResizeTerminal(arg1, arg2, arg3) {
   return window['go']['main']['App']['ResizeTerminal'](arg1, arg2, arg3);
 }
 
+export function SFTPChmod(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SFTPChmod'](arg1, arg2, arg3);
+}
+
 export function SFTPDelete(arg1, arg2) {
   return window['go']['main']['App']['SFTPDelete'](arg1, arg2);
 }
@@ -54,8 +58,28 @@ export function SFTPList(arg1, arg2) {
   return window['go']['main']['App']['SFTPList'](arg1, arg2);
 }
 
+export function SFTPMkdirAll(arg1, arg2) {
+  return window['go']['main']['App']['SFTPMkdirAll'](arg1, arg2);
+}
+
 export function SFTPUpload(arg1, arg2, arg3) {
   return window['go']['main']['App']['SFTPUpload'](arg1, arg2, arg3);
+}
+
+export function SFTPUploadCancel(arg1) {
+  return window['go']['main']['App']['SFTPUploadCancel'](arg1);
+}
+
+export function SFTPUploadChunk(arg1, arg2) {
+  return window['go']['main']['App']['SFTPUploadChunk'](arg1, arg2);
+}
+
+export function SFTPUploadFinish(arg1) {
+  return window['go']['main']['App']['SFTPUploadFinish'](arg1);
+}
+
+export function SFTPUploadStart(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SFTPUploadStart'](arg1, arg2, arg3);
 }
 
 export function SaveHost(arg1) {

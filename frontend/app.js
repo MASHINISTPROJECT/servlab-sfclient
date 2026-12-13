@@ -14,6 +14,13 @@ let earlyEvents = new Map();
 let outputOff = null;
 let closedOff = null;
 let connectionAttempt = 0;
+let hostPickerPurpose = 'ssh';
+let sftpReturnView = 'hosts';
+let uploadProgressOff = null;
+let activeUploadId = null;
+let cancelUploadRequested = false;
+let chmodTarget = null;
+const mockUploads = new Map();
 
 const mockHosts = [
   { id: 'demo-1', name: 'Production API', address: 'api-01.servlab.dev', port: 22, username: 'deploy', group: 'Production', color: 'blue', authType: 'key' },
@@ -39,13 +46,19 @@ const Mock = {
   SendInput: (id, data) => mockSendInput(id, data),
   ResizeTerminal: () => {}, CloseSession: () => {},
   SFTPList: () => [
-    { name: '..', type: 'directory', size: 0, modified: '' },
-    { name: 'app', type: 'directory', size: 0, modified: '' },
-    { name: 'logs', type: 'directory', size: 0, modified: '' },
-    { name: 'deploy.sh', type: 'file', size: 1820, modified: '2026-12-11T14:20:00Z' },
-    { name: '.env', type: 'file', size: 243, modified: '2026-12-10T08:12:00Z' },
+    { name: '..', type: 'directory', size: 0, mode: 493, permissions: 'drwxr-xr-x', modified: '' },
+    { name: 'app', type: 'directory', size: 0, mode: 493, permissions: 'drwxr-xr-x', modified: '' },
+    { name: 'logs', type: 'directory', size: 0, mode: 493, permissions: 'drwxr-xr-x', modified: '' },
+    { name: 'deploy.sh', type: 'file', size: 1820, mode: 420, permissions: '-rw-r--r--', modified: '2026-12-11T14:20:00Z' },
+    { name: '.env', type: 'file', size: 243, mode: 384, permissions: '-rw-------', modified: '2026-12-10T08:12:00Z' },
   ],
-  SFTPDownload: () => btoa('Demo file from ServLab SFClient\n'), SFTPUpload: () => {}, SFTPDelete: () => {}, OpenSFTPFileWithOS: () => '/tmp/ServLab-demo-file.txt',
+  SFTPDownload: () => btoa('Demo file from ServLab SFClient\n'), SFTPUpload: () => {}, SFTPDelete: () => {}, SFTPChmod: () => {},
+  SFTPMkdirAll: () => {},
+  SFTPUploadStart: (_host, _path, total) => { const id = `demo-upload-${Date.now()}`; mockUploads.set(id, { total, written: 0 }); return id; },
+  SFTPUploadChunk: (id, encoded) => { const t = mockUploads.get(id); t.written += atob(encoded).length; return t.written; },
+  SFTPUploadFinish: (id) => { mockUploads.delete(id); }, SFTPUploadCancel: (id) => { mockUploads.delete(id); },
+  OpenSFTPFileWithOS: () => '/tmp/ServLab-demo-file.txt',
+
 };
 const API = W || Mock;
 
@@ -182,19 +195,26 @@ document.addEventListener('click', (e) => {
   const connect = e.target.closest('[data-connect]'), edit = e.target.closest('[data-edit]'), sftp = e.target.closest('[data-sftp]'), del = e.target.closest('[data-delete]'), pick = e.target.closest('[data-open-host]');
   if (connect) connectHost(connect.dataset.connect);
   else if (edit) showHostForm(edit.dataset.edit);
-  else if (sftp) openSftp(sftp.dataset.sftp);
+  else if (sftp) openSftp(sftp.dataset.sftp, 'hosts');
   else if (del) deleteHost(del.dataset.delete);
-  else if (pick) { closeModal('connectModal'); connectHost(pick.dataset.openHost); }
+  else if (pick) { closeModal('connectModal'); if (hostPickerPurpose === 'sftp') openSftp(pick.dataset.openHost, 'hosts'); else connectHost(pick.dataset.openHost); }
 });
 $('#searchInput').addEventListener('input', renderHosts);
 $('#filterAll').addEventListener('click', () => { $('#searchInput').value = ''; renderHosts(); });
-$$('.nav-item').forEach((b) => b.addEventListener('click', () => switchView(b.dataset.view)));
+$$('.nav-item').forEach((b) => b.addEventListener('click', () => {
+  if (b.dataset.view === 'sftp') {
+    if (currentSftpHost) openSftp(currentSftpHost.id, activeSessionId && sessions.get(activeSessionId)?.host.id === currentSftpHost.id ? 'terminal' : 'hosts'); else showHostPicker('sftp');
+  } else switchView(b.dataset.view);
+}));
 function switchView(name) {
-  const terminal = name === 'terminal'; $('#hostsView').hidden = terminal; $('#terminalView').hidden = !terminal;
+  const showingHosts = name === 'hosts', terminal = name === 'terminal', sftp = name === 'sftp';
+  $('#hostsView').hidden = !showingHosts; $('#terminalView').hidden = !terminal; $('#sftpView').hidden = !sftp;
   $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
-  $('#crumbCurrent').textContent = terminal ? 'Терминал' : 'Хосты';
+  $('#crumbCurrent').textContent = terminal ? 'Терминал' : sftp ? 'SFTP' : 'Хосты';
 }
-function showHostPicker() {
+function showHostPicker(purpose = 'ssh') {
+  hostPickerPurpose = purpose;
+  $('#connectModalTitle').textContent = purpose === 'sftp' ? 'Выбери SFTP-хост' : 'Новое SSH-подключение';
   $('#connectChoices').innerHTML = hosts.length
     ? hosts.map((h) => `<button class="connect-choice" data-open-host="${escapeHTML(h.id)}"><span class="host-avatar">${escapeHTML(initials(h.name))}</span><span><strong>${escapeHTML(h.name)}</strong><small>${escapeHTML(h.username)}@${escapeHTML(h.address)}:${h.port || 22}</small></span></button>`).join('')
     : '<div class="sftp-empty">Сначала добавь SSH-хост.</div>';
@@ -340,7 +360,7 @@ $('#terminalTabs').addEventListener('click', (e) => {
   else if (select) switchTerminalSession(select.dataset.sessionSelect);
 });
 $('#termClose').addEventListener('click', () => { if (activeSessionId) closeTerminalSession(activeSessionId); });
-$('#termSftp').addEventListener('click', () => { const session = sessions.get(activeSessionId); if (session) openSftp(session.host.id); });
+$('#termSftp').addEventListener('click', () => { const session = sessions.get(activeSessionId); if (session) openSftp(session.host.id, 'terminal'); });
 const terminalResizeObserver = new ResizeObserver(() => { if (activeSessionId) fitTerminal(sessions.get(activeSessionId)); });
 terminalResizeObserver.observe($('#termOutput'));
 window.addEventListener('resize', () => { if (activeSessionId) fitTerminal(sessions.get(activeSessionId)); });
@@ -352,15 +372,18 @@ async function deleteHost(id) {
     { label: 'Отмена' },
   ]);
 }
-async function openSftp(id) {
+async function openSftp(id, returnView) {
   currentSftpHost = hosts.find((x) => x.id === id); if (!currentSftpHost) return;
-  $('#sftpHostName').textContent = `· ${currentSftpHost.name}`; $('#sftpPath').value = '/'; openModal('sftpModal'); await loadSftp();
+  sftpReturnView = returnView || (activeSessionId && sessions.get(activeSessionId)?.host.id === id ? 'terminal' : 'hosts');
+  $('#sftpHostName').textContent = `${currentSftpHost.name} · ${currentSftpHost.address}`;
+  $('#sftpPath').value = '/'; $('#sftpBack').textContent = sftpReturnView === 'terminal' ? '← Терминал' : '← Хосты';
+  switchView('sftp'); await loadSftp();
 }
 async function loadSftp() {
   const path = $('#sftpPath').value || '.'; $('#sftpFiles').innerHTML = '<div class="sftp-empty">Загрузка…</div>';
   try {
     const files = await API.SFTPList(currentSftpHost.id, path);
-    $('#sftpFiles').innerHTML = files.map((f) => `<div class="sftp-row"><div class="sftp-name" data-name="${escapeHTML(f.name)}" data-type="${f.type}"><span class="file-icon">${f.type === 'directory' ? '▰' : '▧'}</span>${escapeHTML(f.name)}</div><span class="sftp-size">${f.type === 'directory' ? '—' : formatSize(f.size)}</span><span class="sftp-date">${f.modified ? new Date(f.modified).toLocaleString() : '—'}</span><div class="sftp-file-actions">${f.type === 'directory' ? '' : `<button data-file-edit="${escapeHTML(f.name)}" title="Открыть в редакторе">✎</button><button data-file-open="${escapeHTML(f.name)}" title="Открыть приложением Windows">↗</button><button data-file-download="${escapeHTML(f.name)}" title="Скачать">↓</button>`}</div></div>`).join('') || '<div class="sftp-empty">Папка пуста</div>';
+    $('#sftpFiles').innerHTML = files.map((f) => `<div class="sftp-row"><div class="sftp-name" data-name="${escapeHTML(f.name)}" data-type="${f.type}"><span class="file-icon">${f.type === 'directory' ? '▰' : '▧'}</span>${escapeHTML(f.name)}</div><span class="sftp-size">${f.type === 'directory' ? '—' : formatSize(f.size)}</span><button class="permission-button" data-chmod="${escapeHTML(f.name)}" data-mode="${Number(f.mode ?? 420)}" ${f.name === '..' ? 'disabled' : ''}>${escapeHTML(f.permissions || permissionsText(Number(f.mode ?? 420), f.type))}</button><span class="sftp-date">${f.modified ? new Date(f.modified).toLocaleString() : '—'}</span><div class="sftp-file-actions">${f.type === 'directory' ? '' : `<button data-file-edit="${escapeHTML(f.name)}" title="Открыть в редакторе">✎</button><button data-file-open="${escapeHTML(f.name)}" title="Открыть приложением Windows">↗</button><button data-file-download="${escapeHTML(f.name)}" title="Скачать">↓</button>`}</div></div>`).join('') || '<div class="sftp-empty">Папка пуста</div>';
     $('#sftpStatus').textContent = `${files.length} элементов · ${path}`;
   } catch (e) { $('#sftpFiles').innerHTML = `<div class="sftp-empty">${escapeHTML(errText(e))}</div>`; $('#sftpStatus').textContent = 'Не удалось прочитать каталог'; }
 }
@@ -410,16 +433,24 @@ $('#editorSave').addEventListener('click', async () => {
   } catch (e) { showToast(errText(e), 'error'); }
   finally { button.disabled = false; }
 });
+function permissionsText(mode, type = 'file') {
+  const bits = [256,128,64,32,16,8,4,2,1], chars = ['r','w','x','r','w','x','r','w','x'];
+  return (type === 'directory' ? 'd' : '-') + bits.map((bit, i) => mode & bit ? chars[i] : '-').join('');
+}
 function formatSize(n) { if (n < 1024) return `${n} Б`; if (n < 1048576) return `${(n / 1024).toFixed(1)} КБ`; return `${(n / 1048576).toFixed(1)} МБ`; }
 function joinRemote(base, name) { return (base === '/' ? '' : base.replace(/\/$/, '')) + '/' + name; }
 $('#sftpGo').addEventListener('click', loadSftp);
+$('#sftpRefresh').addEventListener('click', loadSftp);
+$('#sftpBack').addEventListener('click', () => switchView(sftpReturnView));
 $('#sftpPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadSftp(); });
 $('#sftpUp').addEventListener('click', () => { let p = $('#sftpPath').value.replace(/\/$/, ''); p = p.slice(0, p.lastIndexOf('/')) || '/'; $('#sftpPath').value = p; loadSftp(); });
 $('#sftpFiles').addEventListener('click', async (e) => {
+  const chmod = e.target.closest('[data-chmod]');
   const item = e.target.closest('.sftp-name');
   const edit = e.target.closest('[data-file-edit]');
   const open = e.target.closest('[data-file-open]');
   const download = e.target.closest('[data-file-download]');
+  if (chmod) { openChmod(chmod.dataset.chmod, Number(chmod.dataset.mode)); return; }
   if (edit) { await openRemoteEditor(edit.dataset.fileEdit); return; }
   if (open) { await openRemoteWithOS(open.dataset.fileOpen); return; }
   if (download) { try { await downloadRemoteFile(download.dataset.fileDownload); } catch (err) { showToast(errText(err), 'error'); } return; }
@@ -432,22 +463,109 @@ $('#sftpFiles').addEventListener('click', async (e) => {
   }
 });
 $('#sftpUpload').addEventListener('click', () => $('#uploadFile').click());
-async function uploadFiles(files, destination = $('#sftpPath').value) {
-  if (!currentSftpHost || !files.length) return;
-  let uploaded = 0; const errors = [];
-  for (const file of files) {
-    try {
-      if (file.size > 50 * 1024 * 1024) throw new Error(`${file.name}: превышен лимит 50 МБ`);
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const remote = joinRemote(destination || '/', file.name);
-      $('#sftpStatus').textContent = `Загрузка ${file.name}…`;
-      await API.SFTPUpload(currentSftpHost.id, remote, bytesToBase64(bytes)); uploaded++;
-    } catch (err) { errors.push(errText(err)); }
+const uploadChunkSize = 1 << 20;
+const maxUploadSize = 10 * 1024 * 1024 * 1024;
+function setUploadProgress(name, bytes, total, visible = true) {
+  const percent = total ? Math.min(100, Math.floor(bytes * 100 / total)) : 0;
+  $('#sftpProgress').hidden = !visible;
+  $('#sftpProgressName').textContent = `${name} · ${formatSize(bytes)} / ${formatSize(total)}`;
+  $('#sftpProgressPercent').textContent = `${percent}%`;
+  $('#sftpProgressFill').style.width = `${percent}%`;
+}
+function ensureSFTPUploadProgressListener() {
+  if (demo || !Runtime?.EventsOn || uploadProgressOff) return;
+  uploadProgressOff = Runtime.EventsOn('sftp:upload-progress', (evt) => {
+    if (evt?.id !== activeUploadId) return;
+    setUploadProgress(evt.path.split('/').pop(), Number(evt.bytes), Number(evt.total));
+  });
+}
+async function uploadOneFile(file, destination, relativePath = '') {
+  if (file.size > maxUploadSize) throw new Error(`${file.name}: лимит загрузки 10 ГБ`);
+  const remote = joinRemote(destination || '/', relativePath || file.name);
+  ensureSFTPUploadProgressListener();
+  const transferId = await API.SFTPUploadStart(currentSftpHost.id, remote, file.size);
+  activeUploadId = transferId;
+  setUploadProgress(file.name, 0, file.size);
+  try {
+    for (let offset = 0; offset < file.size; offset += uploadChunkSize) {
+      if (cancelUploadRequested) throw new Error('Загрузка отменена');
+      const chunk = new Uint8Array(await file.slice(offset, Math.min(offset + uploadChunkSize, file.size)).arrayBuffer());
+      const written = await API.SFTPUploadChunk(transferId, bytesToBase64(chunk));
+      setUploadProgress(file.name, Number(written), file.size);
+    }
+    if (cancelUploadRequested) throw new Error('Загрузка отменена');
+    await API.SFTPUploadFinish(transferId);
+    setUploadProgress(file.name, file.size, file.size);
+  } catch (e) {
+    try { await API.SFTPUploadCancel(transferId); } catch (_) {}
+    throw e;
+  } finally { activeUploadId = null; }
+}
+async function readDroppedEntry(entry, parentPath, files, directories) {
+  const relativePath = parentPath ? `${parentPath}/${entry.name}` : entry.name;
+  if (entry.isFile) {
+    const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+    files.push({ file, relativePath });
+    return;
   }
+  if (!entry.isDirectory) return;
+  directories.add(relativePath);
+  const reader = entry.createReader();
+  let children;
+  do {
+    children = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+    for (const child of children) await readDroppedEntry(child, relativePath, files, directories);
+  } while (children.length);
+}
+async function droppedItemsToUpload(dataTransfer) {
+  const files = [], directories = new Set();
+  for (const item of [...(dataTransfer.items || [])]) {
+    if (item.kind !== 'file') continue;
+    const entry = item.webkitGetAsEntry?.();
+    if (entry) await readDroppedEntry(entry, '', files, directories);
+    else {
+      const file = item.getAsFile?.();
+      if (file) files.push({ file, relativePath: file.name });
+    }
+  }
+  if (!files.length && !directories.size) {
+    for (const file of [...(dataTransfer.files || [])]) files.push({ file, relativePath: file.webkitRelativePath || file.name });
+  }
+  return { files, directories: [...directories] };
+}
+async function uploadFiles(inputFiles, destination = $('#sftpPath').value, inputDirectories = []) {
+  if (!currentSftpHost || !inputFiles.length && !inputDirectories.length) return;
+  const files = inputFiles.map((item) => item?.file ? item : { file: item, relativePath: item.webkitRelativePath || '' });
+  const directories = new Set(inputDirectories);
+  for (const { relativePath } of files) {
+    const parts = relativePath.split('/').filter(Boolean);
+    parts.pop();
+    for (let i = 1; i <= parts.length; i++) directories.add(parts.slice(0, i).join('/'));
+  }
+  cancelUploadRequested = false; $('#sftpCancelUpload').disabled = false;
+  let uploaded = 0, cancelled = false; const errors = [];
+  try {
+    for (const path of [...directories].sort((a, b) => a.split('/').length - b.split('/').length)) {
+      await API.SFTPMkdirAll(currentSftpHost.id, joinRemote(destination || '/', path));
+    }
+    for (const { file, relativePath } of files) {
+      try { await uploadOneFile(file, destination, relativePath); uploaded++; }
+      catch (err) { if (cancelUploadRequested) { cancelled = true; break; } errors.push(errText(err)); }
+    }
+  } catch (err) { errors.push(errText(err)); }
   await loadSftp();
   if (uploaded) showToast(`Загружено файлов: ${uploaded}`);
+  if (cancelled) showToast('Загрузка отменена; незавершённый файл удалён.');
   errors.forEach((message) => showToast(message, 'error'));
+  if (activeUploadId === null) {
+    $('#sftpCancelUpload').disabled = true;
+    setTimeout(() => { if (!activeUploadId) $('#sftpProgress').hidden = true; }, 1200);
+  }
 }
+$('#sftpCancelUpload').addEventListener('click', () => {
+  cancelUploadRequested = true; $('#sftpCancelUpload').disabled = true;
+  $('#sftpProgressName').textContent = 'Останавливаем загрузку…';
+});
 $('#uploadFile').addEventListener('change', async (e) => {
   try { await uploadFiles([...e.target.files]); }
   finally { e.target.value = ''; }
@@ -457,7 +575,24 @@ function sftpDropPath(target) {
   if (!directory || directory.dataset.name === '..') return $('#sftpPath').value || '/';
   return joinRemote($('#sftpPath').value, directory.dataset.name);
 }
-const sftpModalElement = $('#sftpModal');
+function openChmod(name, mode) {
+  chmodTarget = { hostId: currentSftpHost.id, remote: remotePath(name) };
+  $('#chmodPath').textContent = `${currentSftpHost.address}:${chmodTarget.remote}`;
+  $('#chmodError').textContent = '';
+  $$('[data-perm-bit]').forEach((input) => { input.checked = (mode & Number(input.dataset.permBit)) !== 0; });
+  openModal('chmodModal');
+}
+$('#chmodSave').addEventListener('click', async () => {
+  if (!chmodTarget) return;
+  const mode = $$('[data-perm-bit]').filter((input) => input.checked).reduce((sum, input) => sum + Number(input.dataset.permBit), 0);
+  const button = $('#chmodSave'); button.disabled = true;
+  try {
+    await API.SFTPChmod(chmodTarget.hostId, chmodTarget.remote, mode);
+    closeModal('chmodModal'); showToast(`Права установлены: ${permissionsText(mode)}`); await loadSftp();
+  } catch (e) { $('#chmodError').textContent = errText(e); }
+  finally { button.disabled = false; }
+});
+const sftpModalElement = $('#sftpView');
 const sftpDropOverlay = $('#sftpDropOverlay');
 sftpModalElement.addEventListener('dragover', (e) => {
   if ([...(e.dataTransfer?.types || [])].includes('Files')) {
@@ -472,7 +607,10 @@ sftpModalElement.addEventListener('dragleave', (e) => {
 sftpModalElement.addEventListener('drop', async (e) => {
   if (![...(e.dataTransfer?.types || [])].includes('Files')) return;
   e.preventDefault(); const destination = sftpDropPath(e.target); sftpDropOverlay.hidden = true;
-  await uploadFiles([...e.dataTransfer.files], destination);
+  try {
+    const dropped = await droppedItemsToUpload(e.dataTransfer);
+    await uploadFiles(dropped.files, destination, dropped.directories);
+  } catch (err) { showToast(errText(err), 'error'); }
 });
 $('#sftpFiles').addEventListener('click', async (e) => {
   const deleteButton = e.target.closest('[data-file-delete]'); if (!deleteButton) return;
