@@ -13,6 +13,7 @@ let sessionOrder = [];
 let earlyEvents = new Map();
 let outputOff = null;
 let closedOff = null;
+let connectionAttempt = 0;
 
 const mockHosts = [
   { id: 'demo-1', name: 'Production API', address: 'api-01.servlab.dev', port: 22, username: 'deploy', group: 'Production', color: 'blue', authType: 'key' },
@@ -283,8 +284,15 @@ function ensureSSHListeners() {
   });
   closedOff = Runtime.EventsOn('ssh:closed', (id) => removeTerminalSession(id));
 }
+function showSshLoader(host) {
+  $('#sshLoadingHost').textContent = `${host.username}@${host.address}:${host.port || 22}`;
+  $('#sshLoading').hidden = false;
+}
+function hideSshLoader() { $('#sshLoading').hidden = true; }
 async function connectHost(id) {
   const host = hosts.find((h) => h.id === id); if (!host) return;
+  const attempt = ++connectionAttempt;
+  switchView('terminal'); showSshLoader(host);
   try {
     ensureSSHListeners();
     const sid = await API.ConnectHost(id);
@@ -292,9 +300,18 @@ async function connectHost(id) {
     const session = { id: sid, host, tabName: duplicateCount > 1 ? `${host.name} (${duplicateCount})` : host.name, terminal: null, pane: null };
     sessions.set(sid, session); sessionOrder.push(sid);
     createTerminalForSession(session);
-    switchTerminalSession(sid); setStatus(`SSH · ${host.address}`);
+    if (attempt === connectionAttempt) {
+      hideSshLoader(); switchTerminalSession(sid); setStatus(`SSH · ${host.address}`);
+    } else if (session.pane) session.pane.style.display = 'none';
     if (earlyEvents.has(sid)) { const pending = earlyEvents.get(sid); earlyEvents.delete(sid); writeToSession(session, pending); }
-  } catch (e) { setStatus(errText(e), true); }
+  } catch (e) {
+    if (attempt === connectionAttempt) {
+      hideSshLoader();
+      if (activeSessionId && sessions.has(activeSessionId)) switchTerminalSession(activeSessionId);
+      else if (sessionOrder.length) switchTerminalSession(sessionOrder[sessionOrder.length - 1]);
+    }
+    setStatus(errText(e), true);
+  }
 }
 function removeTerminalSession(id) {
   const session = sessions.get(id); if (!session) return;
